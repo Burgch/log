@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <limits>
 #include <list>
+#include <vector>
 #include <string>
 #include <locale>
 #include <ostream>
@@ -56,6 +57,20 @@
 #include <boost/log/attributes/time_traits.hpp>
 #include <boost/log/sinks/auto_newline_mode.hpp>
 #include <boost/log/sinks/text_file_backend.hpp>
+
+#if defined(BOOST_FILESYSTEM_WINDOWS_API)
+#include <cstring>
+#include <boost/winapi/basic_types.hpp>
+#include <boost/winapi/dll.hpp>
+#include <boost/winapi/error_codes.hpp>
+#include <boost/winapi/file_management.hpp>
+#include <boost/winapi/get_last_error.hpp>
+#include <boost/winapi/handles.hpp>
+#include <boost/log/utility/once_block.hpp>
+#else
+#include <sys/types.h>
+#include <sys/stat.h>
+#endif
 
 #if !defined(BOOST_LOG_NO_THREADS)
 #include <mutex>
@@ -100,6 +115,165 @@ BOOST_LOG_ANONYMOUS_NAMESPACE {
         }
 #endif
     }
+
+#if defined(BOOST_FILESYSTEM_WINDOWS_API)
+
+    //! FILE_INFO_BY_HANDLE_CLASS enum entries
+    enum file_info_by_handle_class
+    {
+        file_id_info_class = 18
+    };
+
+    //! FILE_ID_INFO definition from Windows SDK
+    struct file_id_info
+    {
+        boost::winapi::ULONGLONG_ VolumeSerialNumber;
+        boost::winapi::BYTE_ FileId[16];
+    };
+
+    //! GetFileInformationByHandleEx signature. Available since Windows Vista.
+    typedef boost::winapi::BOOL_ (BOOST_WINAPI_WINAPI_CC* get_file_information_by_handle_ex_t)(
+        boost::winapi::HANDLE_ hFile,
+        file_info_by_handle_class FileInformationClass,
+        boost::winapi::LPVOID_ lpFileInformation,
+        boost::winapi::DWORD_ dwBufferSize);
+
+    //! Pointer to GetFileInformationByHandleEx, \c NULL if it is not available
+    get_file_information_by_handle_ex_t g_pGetFileInformationByHandleEx = NULL;
+
+    //! Initializes the pointer to GetFileInformationByHandleEx
+    void init_get_file_information_by_handle_ex() BOOST_NOEXCEPT
+    {
+        boost::winapi::HMODULE_ hKernel32 = boost::winapi::GetModuleHandleW(L"kernel32.dll");
+        if (hKernel32)
+        {
+            g_pGetFileInformationByHandleEx =
+                boost::winapi::get_proc_address< get_file_information_by_handle_ex_t >(hKernel32, "GetFileInformationByHandleEx");
+        }
+    }
+
+    //! Returns \c true if the error code indicates that the OS or the file system does not support a file info class
+    inline bool is_file_info_class_not_supported(boost::winapi::DWORD_ error) BOOST_NOEXCEPT
+    {
+        // The same error codes as is_dir_info_class_not_supported in Boost.Filesystem
+        return error == boost::winapi::ERROR_NOT_SUPPORTED_ || error == boost::winapi::ERROR_INVALID_PARAMETER_ ||
+            error == boost::winapi::ERROR_INVALID_LEVEL_ || error == boost::winapi::ERROR_CALL_NOT_IMPLEMENTED_ ||
+            error == boost::winapi::ERROR_GEN_FAILURE_ || error == boost::winapi::ERROR_INVALID_FUNCTION_ ||
+            error == boost::winapi::ERROR_INTERNAL_ERROR_ || error == 0x80090006u; // NTE_BAD_SIGNATURE
+    }
+
+#endif // defined(BOOST_FILESYSTEM_WINDOWS_API)
+
+    //! A possible Boost.Filesystem extension - identifies a file by its device and file index
+    /*!
+     * The identity is captured when it is queried and does not keep the file open. It may become outdated
+     * if the file is removed or replaced afterwards.
+     */
+    class cached_file_identity
+    {
+    private:
+#if defined(BOOST_FILESYSTEM_WINDOWS_API)
+        //! Volume serial number
+        boost::uint64_t m_Device;
+        //! Low and high 64 bits of the file ID within the volume
+        boost::uint64_t m_FileIndex;
+        boost::uint64_t m_FileIndexHigh;
+#else
+        //! Inode number
+        ino_t m_FileIndex;
+        //! Device ID
+        dev_t m_Device;
+#endif
+
+    public:
+        //! Queries the identity of the file. Returns \c false if the file cannot be queried.
+        bool query(filesystem::path const& p) BOOST_NOEXCEPT
+        {
+#if defined(BOOST_FILESYSTEM_WINDOWS_API)
+            // FILE_READ_ATTRIBUTES
+            const boost::winapi::DWORD_ read_attributes = 0x00000080u;
+            boost::winapi::HANDLE_ h = boost::winapi::CreateFileW(
+                p.c_str(),
+                read_attributes,
+                boost::winapi::FILE_SHARE_DELETE_ | boost::winapi::FILE_SHARE_READ_ | boost::winapi::FILE_SHARE_WRITE_,
+                NULL,
+                boost::winapi::OPEN_EXISTING_,
+                boost::winapi::FILE_FLAG_BACKUP_SEMANTICS_,
+                NULL);
+            if (BOOST_UNLIKELY(h == boost::winapi::INVALID_HANDLE_VALUE_))
+                return false;
+
+            const bool result = query_handle(h);
+            boost::winapi::CloseHandle(h);
+            return result;
+#else
+            struct ::stat st;
+            if (BOOST_UNLIKELY(::stat(p.c_str(), &st) != 0))
+                return false;
+            m_FileIndex = st.st_ino;
+            m_Device = st.st_dev;
+            return true;
+#endif
+        }
+
+        bool operator== (cached_file_identity const& that) const BOOST_NOEXCEPT
+        {
+            return m_FileIndex == that.m_FileIndex &&
+#if defined(BOOST_FILESYSTEM_WINDOWS_API)
+                m_FileIndexHigh == that.m_FileIndexHigh &&
+#endif
+                m_Device == that.m_Device;
+        }
+
+        bool operator< (cached_file_identity const& that) const BOOST_NOEXCEPT
+        {
+            if (m_FileIndex != that.m_FileIndex)
+                return m_FileIndex < that.m_FileIndex;
+#if defined(BOOST_FILESYSTEM_WINDOWS_API)
+            if (m_FileIndexHigh != that.m_FileIndexHigh)
+                return m_FileIndexHigh < that.m_FileIndexHigh;
+#endif
+            return m_Device < that.m_Device;
+        }
+
+#if defined(BOOST_FILESYSTEM_WINDOWS_API)
+    private:
+        //! Queries the identity of an open file
+        bool query_handle(boost::winapi::HANDLE_ h) BOOST_NOEXCEPT
+        {
+            BOOST_LOG_ONCE_BLOCK()
+            {
+                init_get_file_information_by_handle_ex();
+            }
+
+            if (g_pGetFileInformationByHandleEx)
+            {
+                // FILE_ID_INFO supports the 128-bit file IDs used by ReFS
+                file_id_info id_info;
+                if (g_pGetFileInformationByHandleEx(h, file_id_info_class, &id_info, sizeof(id_info)))
+                {
+                    m_Device = id_info.VolumeSerialNumber;
+                    std::memcpy(&m_FileIndex, id_info.FileId, sizeof(m_FileIndex));
+                    std::memcpy(&m_FileIndexHigh, id_info.FileId + sizeof(m_FileIndex), sizeof(m_FileIndexHigh));
+                    return true;
+                }
+
+                if (!is_file_info_class_not_supported(boost::winapi::GetLastError()))
+                    return false;
+            }
+
+            // FILE_ID_INFO requires Windows 8 and may not be supported by the file system
+            boost::winapi::BY_HANDLE_FILE_INFORMATION_ info;
+            if (!boost::winapi::GetFileInformationByHandle(h, &info))
+                return false;
+
+            m_Device = info.dwVolumeSerialNumber;
+            m_FileIndex = (static_cast< boost::uint64_t >(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+            m_FileIndexHigh = 0u;
+            return true;
+        }
+#endif // defined(BOOST_FILESYSTEM_WINDOWS_API)
+    };
 
     typedef filesystem::path::string_type path_string_type;
     typedef path_string_type::value_type path_char_type;
@@ -692,6 +866,26 @@ BOOST_LOG_ANONYMOUS_NAMESPACE {
         //! The string type compatible with the universal path type
         typedef filesystem::path::string_type path_string_type;
 
+        //! Finds files in the list of stored files, querying the identity of each stored file once
+        class stored_file_finder
+        {
+        private:
+            file_list const& m_Files;
+            //! Sorted identities of the stored files
+            std::vector< cached_file_identity > m_Identities;
+            bool m_IdentitiesQueried;
+
+        public:
+            explicit stored_file_finder(file_list const& files) BOOST_NOEXCEPT :
+                m_Files(files),
+                m_IdentitiesQueried(false)
+            {
+            }
+
+            //! Checks if the file is equivalent to one of the stored files
+            bool is_stored(filesystem::path const& p);
+        };
+
     private:
         //! A reference to the repository this collector belongs to
         shared_ptr< file_collector_repository > m_pRepository;
@@ -987,6 +1181,34 @@ BOOST_LOG_ANONYMOUS_NAMESPACE {
         return equiv;
     }
 
+    //! Checks if the file is equivalent to one of the stored files
+    bool file_collector::stored_file_finder::is_stored(filesystem::path const& p)
+    {
+        if (m_Files.empty())
+            return false;
+
+        if (!m_IdentitiesQueried)
+        {
+            // Stored files that cannot be queried, e.g. because they were removed, are not equivalent to any file
+            m_Identities.reserve(m_Files.size());
+            cached_file_identity identity;
+            for (file_list::const_iterator it = m_Files.begin(), end = m_Files.end(); it != end; ++it)
+            {
+                if (identity.query(it->m_Path))
+                    m_Identities.push_back(identity);
+            }
+            std::sort(m_Identities.begin(), m_Identities.end());
+            m_IdentitiesQueried = true;
+        }
+
+        cached_file_identity identity;
+        if (BOOST_LIKELY(identity.query(p)))
+            return std::binary_search(m_Identities.begin(), m_Identities.end(), identity);
+
+        // Let filesystem::equivalent handle the files that cannot be queried
+        return std::find_if(m_Files.begin(), m_Files.end(), file_info::equivalent_file(p)) != m_Files.end();
+    }
+
     //! Scans the target directory for the files that have already been stored
     file::scan_result file_collector::scan_for_files(file::scan_method method, filesystem::path const& pattern)
     {
@@ -1009,6 +1231,7 @@ BOOST_LOG_ANONYMOUS_NAMESPACE {
                 BOOST_LOG_EXPR_IF_MT(std::lock_guard< std::mutex > lock(m_Mutex);)
 
                 file_list files;
+                stored_file_finder stored_files(m_Files);
                 filesystem::directory_iterator it(dir), end;
                 uintmax_t total_size = 0u;
                 for (; it != end; ++it)
@@ -1025,7 +1248,7 @@ BOOST_LOG_ANONYMOUS_NAMESPACE {
                             match_pattern(filename_string(info.m_Path), mask, file_number, file_number_parsed))
                         {
                             // Check that there are no duplicates in the resulting list
-                            if (std::find_if(m_Files.begin(), m_Files.end(), file_info::equivalent_file(info.m_Path)) == m_Files.end())
+                            if (!stored_files.is_stored(info.m_Path))
                             {
                                 info.m_Size = filesystem::file_size(info.m_Path);
                                 total_size += info.m_Size;

@@ -178,6 +178,39 @@ BOOST_FIXTURE_TEST_CASE(scan_differently_spelled_directory, temp_dir_fixture)
     BOOST_CHECK_EQUAL(backend->scan_for_files(), 0u);
 }
 
+// A file equivalent to a tracked file must not be tracked again under a different name
+BOOST_FIXTURE_TEST_CASE(scan_equivalent_file_with_different_name, temp_dir_fixture)
+{
+    create_file("app_00000.log");
+
+    backend_ptr backend = make_backend("app_%5N.log");
+    BOOST_CHECK_EQUAL(backend->scan_for_files(), 1u);
+
+    boost::system::error_code ec;
+    fs::create_hard_link(dir / "app_00000.log", dir / "app_00001.log", ec);
+    if (ec)
+    {
+        BOOST_TEST_MESSAGE("Skipping the test, hard links are not supported: " << ec.message());
+        return;
+    }
+
+    BOOST_CHECK_EQUAL(backend->scan_for_files(), 0u);
+}
+
+// Tracked files that were removed must not prevent finding new files
+BOOST_FIXTURE_TEST_CASE(scan_after_tracked_file_removed, temp_dir_fixture)
+{
+    create_file("app_00000.log");
+    create_file("app_00001.log");
+
+    backend_ptr backend = make_backend("app_%5N.log");
+    BOOST_CHECK_EQUAL(backend->scan_for_files(), 2u);
+
+    fs::remove(dir / "app_00000.log");
+    create_file("app_00002.log");
+    BOOST_CHECK_EQUAL(backend->scan_for_files(), 1u);
+}
+
 // Rotating a file found by a scan must not track it twice, which would count it twice towards max_files
 BOOST_FIXTURE_TEST_CASE(rotation_of_scanned_file_does_not_duplicate, temp_dir_fixture)
 {
